@@ -85,32 +85,40 @@ chrome.commands.onCommand.addListener(async (name,tab) => {
 async function language(tabId, supplied) {
   return langCode(supplied) || langCode(await chrome.tabs.detectLanguage(tabId).catch(()=>""));
 }
+function canTranslate(s, {url, lang, privatePage, manual}) {
+  return s.sites[url.hostname]?.policy !== "exclude" && (manual || automatic(s,url,lang,privatePage));
+}
+function sitePolicy(s, host) {
+  const policy = s.sites[host]?.policy || "default";
+  return policy === "always" && !s.auto ? "default" : policy;
+}
 chrome.runtime.onConnect.addListener(port => {
   const sender = port.sender, url = webUrl(sender?.url);
   if (port.name !== "page" || !url || sender.frameId !== 0 || !sender.tab || sender.id !== chrome.runtime.id)
     return port.disconnect();
   const controller = new AbortController();
-  const page = {port,id:sender.tab.id,controller};
+  const page = {id:sender.tab.id,host:url.hostname,controller,ready:null,settings:null};
   pages.add(page);
-  let ready, busy = 0;
+  let busy = 0;
   const reply = msg => { if (!controller.signal.aborted) { try { port.postMessage(msg); } catch {} } };
   port.onDisconnect.addListener(() => { controller.abort(); pages.delete(page); });
   async function begin(msg) {
-    const s = await settings(), lang = await language(page.id,msg.lang);
     const current = documentUrl(sender.url,msg.path);
     const privatePage = !!(msg.sensitive || sender.tab.incognito || sensitiveUrl(current));
-    if (s.sites[url.hostname]?.policy === "exclude" || (!msg.manual && !automatic(s,current,lang,privatePage)))
-      throw Error("이 페이지에서는 자동 번역이 꺼져 있습니다.");
-    return {s,persist:!privatePage && !s.sites[url.hostname]?.noCache};
+    const [s,lang] = await Promise.all([settings(),language(page.id,msg.lang)]);
+    page.settings ??= s; // A save during language detection may already have supplied newer settings.
+    return {url:current,lang,privatePage,manual:!!msg.manual};
   }
   port.onMessage.addListener(async msg => {
-    if (msg.op === "begin" && !ready) { ready = begin(msg); ready.catch(()=>{}); return; }
-    if (msg.op !== "batch" || !ready || !Number.isSafeInteger(msg.id) || busy >= 2) {
+    if (msg.op === "begin" && !page.ready) { page.ready = begin(msg); page.ready.catch(()=>{}); return; }
+    if (msg.op !== "batch" || !page.ready || !Number.isSafeInteger(msg.id) || busy >= 2) {
       reply({id:msg.id,error:"잘못된 번역 요청입니다."}); return;
     }
     busy++;
     try {
-      const {s,persist} = await ready;
+      const context = await page.ready, s = page.settings;
+      if (!canTranslate(s,context)) throw Error("이 페이지에서는 번역이 꺼져 있습니다.");
+      const persist = !context.privatePage && !s.sites[url.hostname]?.noCache;
       const translations = await translate(s,msg.items,url.hostname,persist,controller.signal);
       reply({id:msg.id,translations});
     } catch(e) {
@@ -158,16 +166,27 @@ async function save(msg) {
   if (updated.auto && host && sites[host]?.policy === "always" &&
       !await chrome.permissions.contains({origins:[sitePattern(host)]})) throw Error("이 사이트에 대한 접근을 허용하세요.");
   await chrome.storage.local.set({settings:updated});
-  await register();
-  const ids = new Set(Array.from(pages,p=>p.id));
-  for (const p of pages) p.controller.abort();
-  if (host) ids.add(tab.id);
-  await Promise.allSettled(Array.from(ids, async id => {
-    await sendTab(id,{op:"stop"});
-    await notice(id,"");
-    await sendTab(id,{op:"refresh"});
+  for (const page of pages) page.settings = updated;
+  const translationChanged = s.model !== updated.model || s.effort !== effort || s.target !== updated.target;
+  const globalRulesChanged = (s.auto && s.all) !== (updated.auto && updated.all) ||
+    [...new Set([...s.langs,...updated.langs])].some(lang =>
+      (s.auto && s.langs.includes(lang)) !== (updated.auto && updated.langs.includes(lang)));
+  const changedSites = new Set([...Object.keys(s.sites),...Object.keys(sites)].filter(name =>
+    sitePolicy(s,name) !== sitePolicy(updated,name)));
+  const tabs = new Map(Array.from(pages,p=>[p.id,p]));
+  if (host && !tabs.has(tab.id)) tabs.set(tab.id,{id:tab.id,host});
+  await Promise.allSettled(Array.from(tabs.values(), async page => {
+    if (!translationChanged && !globalRulesChanged && !changedSites.has(page.host)) return;
+    const context = await page.ready;
+    if (page.controller?.signal.aborted) return;
+    const blocked = sites[page.host]?.policy === "exclude" || (context && !canTranslate(updated,context));
+    if (context && !blocked && !translationChanged) return;
+    page.controller?.abort();
+    await sendTab(page.id,{op:blocked ? "stop" : "restart",target:updated.target});
+    await notice(page.id,"");
   }));
-  await changeCache([],updated.cacheMB);
+  if (globalRulesChanged || changedSites.size) await register();
+  if (s.cacheMB !== updated.cacheMB) await changeCache([],updated.cacheMB,undefined,updated.cacheMB === 0);
   return {ok:true};
 }
 chrome.runtime.onMessage.addListener((msg,sender,respond) => {

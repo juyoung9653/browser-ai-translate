@@ -48,14 +48,15 @@ try {
   await cp(path.join(root,"extension"),ext,{recursive:true});
   const manifestFile=path.join(ext,"manifest.json");
   if (!headed) {
-    const m=JSON.parse(await readFile(manifestFile,"utf8")); m.host_permissions=[modrinth?"*://modrinth.com/*":"*://fixture.example/*"];
+    const m=JSON.parse(await readFile(manifestFile,"utf8"));
+    m.host_permissions=modrinth?["*://modrinth.com/*"]:["*://fixture.example/*","*://other.example/*"];
     await writeFile(manifestFile,JSON.stringify(m));
   }
   const exe=process.env.BRAVE_EXE || path.join(process.env.LOCALAPPDATA,"BraveSoftware/Brave-Browser/Application/brave.exe");
   browser=spawn(exe,["--user-data-dir="+profile,"--disable-extensions-except="+ext,"--load-extension="+ext,
     "--remote-debugging-port=0","--remote-debugging-address=127.0.0.1","--no-first-run","--no-default-browser-check",
     "--disable-background-networking","--disable-component-update","--disable-sync","--disable-brave-update","--no-proxy-server",
-    ...(modrinth?[]:["--host-resolver-rules=MAP fixture.example 127.0.0.1,MAP * ~NOTFOUND"]),
+    ...(modrinth?[]:["--host-resolver-rules=MAP fixture.example 127.0.0.1,MAP other.example 127.0.0.1,MAP * ~NOTFOUND"]),
     "--disable-features=BraveVPN,BraveNews",
     ...(headed?["--window-size=950,760","--window-position=40,40","--force-renderer-accessibility"]:["--headless=new"]),
     fixture],{stdio:"ignore",windowsHide:!headed});
@@ -247,6 +248,37 @@ try {
       await send("toggle",{target:"ko"});
       await until(()=>displays("#one"),"reasoning effort translation failed");
       assert.ok(await worker.run("calls.some(c=>c.model==='gpt-6.2-astra' && c.effort==="+JSON.stringify(effort)+")"),"effort missing or wrong cache hit");
+      if (effort === "high") {
+        const manual = {...values,auto:false,model:"gpt-6.2-astra",effort};
+        const count = await worker.run("calls.length");
+        assert.ok((await ui("save",{host:"fixture.example",values:{...manual,budget:2},policy:"default"})).ok);
+        assert.ok(await displays("#one"),"Budget change restored a manual translation");
+        assert.equal(await worker.run("calls.length"),count);
+        await worker.run(`globalThis.cacheFailures=0;
+          const transaction=IDBDatabase.prototype.transaction;
+          IDBDatabase.prototype.transaction=function(stores,mode,...args){
+            const tx=transaction.call(this,stores,mode,...args);
+            if(mode==="readwrite" && stores.includes("rows")){
+              cacheFailures++;
+              queueMicrotask(()=>tx.abort());
+            }
+            return tx;
+          };`);
+        await page.run('document.body.insertAdjacentHTML("beforeend","<p id=storage>Text despite disk failure</p>")');
+        await until(()=>displays("#storage"),"Cache failure discarded the translation");
+        assert.ok(await worker.run("cacheFailures > 0"));
+        await worker.run("IDBDatabase.prototype.transaction=transaction");
+        await ui("clear");
+        assert.ok((await ui("save",{host:"fixture.example",values:manual,policy:"default",noCache:true})).ok);
+        await page.run('document.body.insertAdjacentHTML("beforeend","<p id=memory>New memory only text</p>")');
+        await until(()=>displays("#memory"),"Cache preference stopped the session");
+        assert.equal((await ui("view")).bytes,0);
+        assert.ok((await ui("save",{host:"fixture.example",values:{...manual,budget:0},policy:"default"})).ok);
+        const capped = await worker.run("calls.length");
+        await page.run('document.body.insertAdjacentHTML("beforeend","<p>New text after budget change</p>")');
+        await until(async()=>(await send("info")).status.includes("상한"),"New budget was not enforced");
+        assert.equal(await worker.run("calls.length"),capped);
+      }
       await send("stop");
     }
     await ui("clear");
@@ -255,8 +287,19 @@ try {
     await page.call("Page.reload");
     await until(()=>displays("#one"),"registered auto script failed after reload");
     assert.equal((await ui("view")).bytes,0);
+    const otherUrl = fixture.replace("fixture.example","other.example");
+    await control.call("Target.createTarget",{url:otherUrl,background:true});
+    const other = await connect((await find("page",otherUrl)).webSocketDebuggerUrl);
+    const otherTab = await until(()=>worker.run("chrome.tabs.query({url:'*://other.example/*'}).then(t=>t.find(tab=>tab.status==='complete' && tab.url)?.id)"),"Second tab did not load");
+    const toggled = await ui("toggle",{tabId:otherTab});
+    assert.ok(!toggled.error,toggled.error);
+    await until(()=>other.run('document.querySelector("#one")?.textContent.startsWith("번역")'),"Second manual tab did not translate");
     assert.equal((await ui("save",{host:"fixture.example",values,policy:"exclude",noCache:true})).ok,true);
     assert.equal((await send("info")).active,false);
+    assert.ok(await other.run('document.querySelector("#one").textContent.startsWith("번역")'),"Unrelated tab was restored");
+    await other.run('document.body.insertAdjacentHTML("beforeend","<p id=continued>More text after settings change</p>")');
+    await until(()=>other.run('document.querySelector("#continued").textContent.startsWith("번역")'),"Unrelated session stopped");
+    other.close();
     assert.ok((await ui("toggle")).error.includes("제외"));
     assert.equal(await worker.run("(async()=> (await chrome.scripting.getRegisteredContentScripts()).length)()"),0);
     console.log("Saved site policy, persistent registration, automatic translation after reload, no-disk site, exclusion and removal of registration passed.");

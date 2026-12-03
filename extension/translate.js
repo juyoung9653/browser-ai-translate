@@ -153,9 +153,13 @@ export async function translate(s, items, scope, persist, signal) {
     try {
       const out = await requestBatch(s,fresh.map(r=>r.item),owner.controller.signal);
       if (useDisk && !owner.controller.signal.aborted) {
-        const current = await settings();
-        if (!current.sites[scope]?.noCache && current.cacheMB)
-          await changeCache(fresh.flatMap((r,i)=>out[i] === null ? [] : [[r.key,out[i]]]),current.cacheMB,generation);
+        try {
+          const current = await settings();
+          if (!current.sites[scope]?.noCache && current.cacheMB)
+            await changeCache(fresh.flatMap((r,i)=>out[i] === null ? [] : [[r.key,out[i]]]),current.cacheMB,generation);
+        } catch {
+          // The paid translation remains usable when local storage is unavailable.
+        }
       }
       fresh.forEach((r,i) => r.resolve(out[i]));
     } catch (err) { fresh.forEach(r => r.reject(err)); }

@@ -547,21 +547,28 @@
   // tree. Check for new roots in short slices only while translation is active.
   function discoverLater(s) {
     let hosts = null;
+    let delay = 900;
     function slice() {
       if (s !== session) return;
       hosts ??= walk(document, NodeFilter.SHOW_ELEMENT);
       const end = performance.now() + 4;
       for (let i = 0; i < 500 && (i === 0 || performance.now() < end); i++) {
         const host = hosts.next().value;
-        if (!host) { hosts = null; break; }
+        if (!host) {
+          hosts = null;
+          s.discoveryTimer = setTimeout(slice, delay);
+          delay = Math.min(delay * 2, 8000);
+          return;
+        }
         if (host.shadowRoot && !watched.has(host.shadowRoot)) {
+          delay = 900;
           inspectAdded(s, host.shadowRoot);
           addRoot(s, host);
           if (!checkPage(s)) return;
           schedule(s);
         }
       }
-      s.discoveryTimer = setTimeout(slice, hosts ? 100 : 900);
+      s.discoveryTimer = setTimeout(slice, 100);
     }
     s.discoveryTimer = setTimeout(slice, 300);
   }
@@ -622,6 +629,15 @@
         else start(true, msg.target);
         break;
       case "stop": stop(); break;
+      case "restart":
+        if (session?.manual) {
+          stop();
+          start(true, msg.target);
+        } else {
+          stop();
+          void refresh();
+        }
+        break;
       case "refresh": void refresh(); break;
       case "route": routeChanged(); break;
       case "info": break;

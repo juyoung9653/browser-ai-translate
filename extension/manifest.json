@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "페이지 번역",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "description": "OpenAI로 웹페이지를 번역하고 같은 명령으로 원문을 복원합니다.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArrzAUYCkSTzE8A2sBZ/XspvQzyQbGYx+6kI9Igfjwso4okHj1mPJeHQvlpqj6OICKq5H27PnugUl2ndrUwehHLK17zTY/HgVwXB7sVvFfaAnWZACIxydp4W1Ua9Ce7rQai/o07uN8ghKEK/0ZOgyY4C+k2IS/pPZIwDwy9mCMjSbifHR1K+bD/ODGb8BJrQP87QV91DHmJizMzNrMpVMOjbDtnrhDfSJDS78irFOsIkzwW3w9ZrEMF9Dx56ZFspl+4gKVpyNodJ+qQEcnMhXOhaUmQyYvooRtcJdGl4xkVa54FtCxavw6DMr6xtW2JRwf3fftdCZ5FNmLjgh97+20QIDAQAB",
   "permissions": ["activeTab", "contextMenus", "scripting", "storage", "nativeMessaging"],
