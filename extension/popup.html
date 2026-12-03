@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>페이지 번역</title>
+<link rel="stylesheet" href="popup.css">
+<main>
+  <header><div><h1>페이지 번역</h1><p id="site">페이지 확인 중…</p></div><kbd id="shortcut"></kbd></header>
+  <button id="toggle" class="primary" disabled>이 페이지 번역</button>
+  <p id="status" role="status" aria-live="polite"></p>
+  <form id="settings">
+    <fieldset><legend>자동 번역</legend>
+      <label class="check"><input id="auto" type="checkbox">자동 번역 켜기</label>
+      <label>현재 사이트<select id="policy"><option value="default">기본 설정 따르기</option><option value="always">항상 번역</option><option value="exclude">번역 제외</option></select></label>
+      <label class="check"><input id="thisLang" type="checkbox"><span id="langLabel">이 언어 항상 번역</span></label>
+      <label class="check"><input id="all" type="checkbox">모든 외국어 페이지 자동 번역</label>
+      <p id="privacy" hidden>민감한 페이지입니다. 수동으로 번역할 수 있으며 번역문은 디스크에 저장하지 않습니다.</p>
+    </fieldset>
+    <details id="modelPanel"><summary>모델·생각 강도·번역 언어</summary>
+      <label>OpenAI 모델<select id="model"></select></label>
+      <label>생각 강도<select id="effort"></select></label>
+      <p id="modelRate"></p>
+      <button type="button" id="reloadModels">내 모델 목록 새로고침</button>
+      <p id="modelState" role="status">공식 문서의 번역 모델을 표시합니다.</p>
+      <label>번역 결과 언어<select id="target"></select></label>
+      <button type="button" id="api">저장된 모델 연결 확인</button><p id="apiState" role="status"></p>
+    </details>
+    <details><summary>사용량과 캐시</summary>
+      <p id="usage"></p>
+      <label>누적 비용 상한 (USD)<input id="budget" type="number" min="0" max="100000" step="0.01" required></label>
+      <p>0으로 저장하면 새 번역 요청을 멈춥니다. 무료 크레딧 잔액은 OpenAI 결제 화면에서 확인하세요. 구매 잔액이 있으면 무료분 소진 후 사용될 수 있습니다.</p>
+      <label>캐시 최대 크기 (MiB)<input id="cacheMB" type="number" min="0" max="500" required></label>
+      <label class="check"><input id="noCache" type="checkbox">현재 사이트 번역문을 디스크에 저장하지 않기</label>
+      <div class="row"><span id="size"></span><button type="button" id="clear">캐시 삭제</button></div>
+    </details>
+    <details><summary>저장한 사이트와 언어</summary><div id="rules"></div><div id="langs"></div></details>
+    <div class="footer"><button type="button" id="keys">단축키 설정 ↗</button><button id="save" type="submit">설정 저장</button></div>
+  </form>
+</main>
+<script type="module" src="popup.js"></script>
+</html>
