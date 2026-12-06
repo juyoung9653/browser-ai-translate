@@ -28,18 +28,22 @@ function reserve(amount, signal) {
     await chrome.storage.local.set({ledger:u});
   });
 }
-function settle(amount, model, result) {
+function settle(amount, model, result, outputError) {
   return serialized(async () => {
     const u = await usage(), n = result.usage;
-    if (n && [n.input,n.output,n.cached].every(v => Number.isSafeInteger(v) && v >= 0) && n.cached <= n.input) {
+    const known = n && [n.input,n.output,n.cached,n.write ?? 0].every(v => Number.isSafeInteger(v) && v >= 0) &&
+      n.cached + (n.write ?? 0) <= n.input;
+    if (known) {
       u.input += n.input; u.output += n.output; u.cached += n.cached;
       u.cost += price(models[model], n.input, n.output, n.cached, n.write || 0);
-    } else if (result.code === "uncertain" || !result.error) {
+    } else if (result.code === "uncertain" || !result.error || outputError || n != null) {
       u.unknown += amount;
-      return chrome.storage.local.set({ledger:u}); // Unknown charges keep their reservation across restarts.
+      await chrome.storage.local.set({ledger:u}); // Unknown charges keep their reservation across restarts.
+      return false;
     }
     u.held = Math.max(0, u.held - amount);
     await chrome.storage.local.set({ledger:u});
+    return known;
   });
 }
 export function nativeRequest(msg, signal) {
@@ -94,7 +98,7 @@ function check(items) {
       items.reduce((n,i) => n+i.text.length+i.context.length,0) > 8000)
     throw Error("번역 묶음의 크기를 확인할 수 없습니다.");
 }
-async function requestBatch(s,items,signal) {
+async function requestOnce(s,items,signal) {
   const chars = items.reduce((n,i) => n+i.text.length,0);
   const rate = models[s.model];
   const headroom = {none:0,minimal:512,low:2048,medium:4096,high:8192,xhigh:16384,max:24576};
@@ -106,13 +110,31 @@ async function requestBatch(s,items,signal) {
   await reserve(amount,signal);
   const reply = await nativeRequest({op:"translate",model:s.model,target:s.target,effort:s.effort,
     structured:rate.structured,items,maxOutput},signal);
-  await settle(amount,s.model,reply);
-  if (reply.error) throw Error(reply.error);
-  if (!Array.isArray(reply.translations) || reply.translations.length !== items.length)
-    throw Error("번역 응답의 문단 수나 내용이 올바르지 않습니다.");
+  // The installed host also uses "invalid" for rejected requests. Only these
+  // specific messages mean a completed response could not be mapped to inputs.
+  const outputError = reply.code === "invalid" && (reply.error === "번역 개수 또는 응답 형식이 맞지 않습니다." ||
+    reply.error === "번역 응답 형식을 확인할 수 없습니다.");
+  const known = await settle(amount,s.model,reply,outputError);
+  if (reply.error && !outputError) throw Error(reply.error);
+  if (!known) throw Error("번역 사용량을 확인할 수 없습니다.");
+  if (outputError || !Array.isArray(reply.translations) || reply.translations.length !== items.length) return null;
   const markers = text => (text.match(/⟦L\d+⟧/gu) || []).sort().join("|");
   return reply.translations.map((value,i) =>
     typeof value === "string" && value.trim() && markers(value) === markers(items[i].text) ? value : null);
+}
+
+async function requestBatch(s,items,signal) {
+  const batch = await requestOnce(s,items,signal);
+  if (batch !== null) return batch;
+  // A missing position shifts every following result. Discard the entire
+  // ambiguous array; give each item at most one separately budgeted attempt.
+  if (items.length === 1) return [null];
+  const out = [];
+  for (const item of items) {
+    const single = await requestOnce(s,[item],signal);
+    out.push(single?.[0] ?? null);
+  }
+  return out;
 }
 
 // A pending batch survives navigation only while another live document needs a result.
