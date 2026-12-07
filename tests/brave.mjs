@@ -7,6 +7,7 @@ import path from "node:path";
 import http from "node:http";
 import assert from "node:assert/strict";
 import {fileURLToPath} from "node:url";
+import {checkCache} from "./cache.mjs";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)),"..");
 const tmp = await mkdtemp(path.join(tmpdir(),"brave-ai-test-"));
 const profile = path.join(tmp,"profile"), ext = path.join(tmp,"extension");
@@ -46,6 +47,7 @@ const headed = autoModrinth || process.argv.includes("--menu");
 let browser,control,exit;
 try {
   await cp(path.join(root,"extension"),ext,{recursive:true});
+  if (!headed && !modrinth) await writeFile(path.join(ext,"cache-test.html"),"<!doctype html><title>Cache test</title>");
   const manifestFile=path.join(ext,"manifest.json");
   if (!headed) {
     const m=JSON.parse(await readFile(manifestFile,"utf8"));
@@ -70,6 +72,20 @@ try {
   await until(()=>worker.run("!!globalThis.chrome?.tabs"),"Extension worker did not initialize");
   const page=await connect((await find("page",modrinth?"https://modrinth.com/":fixture)).webSocketDebuggerUrl);
   console.log("Brave", (await control.call("Browser.getVersion")).product);
+  if (!headed && !modrinth) {
+    const url="chrome-extension://"+id+"/cache-test.html";
+    const cacheTab=await worker.run(`chrome.tabs.create({active:false,url:${JSON.stringify(url)}}).then(t=>t.id)`);
+    const cachePage=await connect((await find("page",url)).webSocketDebuggerUrl);
+    try {
+      await until(()=>cachePage.run(`location.href===${JSON.stringify(url)} && document.readyState==="complete"`).catch(()=>false),
+        "Cache test page did not load");
+      assert.equal(await cachePage.run(`(${checkCache.toString()})()`),true);
+      console.log("Disk cache migration, usage and eviction matched.");
+    } finally {
+      cachePage.close();
+      await worker.run(`chrome.tabs.remove(${cacheTab})`);
+    }
+  }
   const tab=await worker.run("(async()=> (await chrome.tabs.query({active:true,lastFocusedWindow:true}))[0].id)()");
   // Verify the installed real bridge with a request rejected before it can contact the API.
   const bridge=await worker.run("chrome.runtime.sendNativeMessage('local.brave_page_translate',{id:'bridge-test',op:'status',model:'invalid-test-model'})");

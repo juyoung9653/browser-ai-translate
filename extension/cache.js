@@ -1,13 +1,27 @@
-// Only a digest and the translated text are saved. The byte limit includes a per-row allowance.
+// No source text or hit history is saved. The byte estimate includes row and index overhead.
 const utf8 = new TextEncoder();
+const rowAllowance = 192;
+const countUses = (previous = 0, extra = 1) => Math.min(Number.MAX_SAFE_INTEGER, previous + extra);
 let opening, epoch = 0;
 function database() {
   if (!opening) opening = new Promise((resolve, reject) => {
-    const req = indexedDB.open("translated-text", 1);
-    req.onupgradeneeded = () => {
-      const rows = req.result.createObjectStore("rows", {keyPath:"key"});
-      rows.createIndex("time", "time");
-      req.result.createObjectStore("meta");
+    const req = indexedDB.open("translated-text", 2);
+    req.onupgradeneeded = ({oldVersion}) => {
+      const db = req.result;
+      const rows = oldVersion ? req.transaction.objectStore("rows") : db.createObjectStore("rows", {keyPath:"key"});
+      if (!oldVersion) db.createObjectStore("meta");
+      else rows.deleteIndex("time");
+      rows.createIndex("eviction", ["uses", "time"]);
+      if (oldVersion) {
+        // Historical hits weren't tracked. Keep the original time and give each row one use.
+        const scan = rows.openCursor();
+        scan.onsuccess = () => {
+          const cur = scan.result;
+          if (!cur) return;
+          cur.update({...cur.value, uses:1});
+          cur.continue();
+        };
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => { opening = null; reject(req.error); };
@@ -19,14 +33,41 @@ export async function keyOf(parts) {
   return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
 }
 export const cacheEpoch = () => epoch;
+function readRows(db, positions, results, track) {
+  return new Promise((resolve,reject) => {
+    const tx = db.transaction("rows", track ? "readwrite" : "readonly");
+    tx.oncomplete = () => resolve(results);
+    tx.onabort = () => reject(tx.error || Error("저장 공간 오류"));
+    const rows = tx.objectStore("rows");
+    for (const [key, indexes] of positions) {
+      const req = rows.get(key);
+      req.onsuccess = () => {
+        const row = req.result;
+        for (const i of indexes) results[i] = row?.value;
+        if (row && track) {
+          row.uses = countUses(row.uses, indexes.length);
+          row.time = Date.now();
+          rows.put(row);
+        }
+      };
+    }
+  });
+}
 export async function lookup(keys) {
+  if (!keys.length) return [];
   const db = await database();
-  const rows = db.transaction("rows").objectStore("rows");
-  return Promise.all(keys.map(key => new Promise((resolve,reject) => {
-    const req = rows.get(key);
-    req.onsuccess = () => resolve(req.result?.value);
-    req.onerror = () => reject(req.error);
-  })));
+  const positions = new Map();
+  keys.forEach((key, i) => {
+    if (!positions.has(key)) positions.set(key, []);
+    positions.get(key).push(i);
+  });
+  try {
+    // Serialize with eviction, clearing and other hits so increments aren't lost.
+    return await readRows(db, positions, new Array(keys.length), true);
+  } catch {
+    // A failed metadata write must not make an otherwise readable translation unavailable.
+    return readRows(db, positions, new Array(keys.length), false);
+  }
 }
 export async function changeCache(entries, maxMB, expected = epoch, clear = false) {
   if (clear) epoch++;
@@ -45,7 +86,7 @@ export async function changeCache(entries, maxMB, expected = epoch, clear = fals
       function next() {
         if (pos >= entries.length) {
           if (total <= limit) { meta.put(total,"bytes"); return; }
-          const scan = rows.index("time").openCursor();
+          const scan = rows.index("eviction").openCursor();
           scan.onsuccess = () => {
             const cur = scan.result;
             if (total <= limit || !cur) { meta.put(Math.max(0,total),"bytes"); return; }
@@ -54,11 +95,11 @@ export async function changeCache(entries, maxMB, expected = epoch, clear = fals
           };
           return;
         }
-        const [key, value] = entries[pos++], bytes = utf8.encode(value).length + 192;
+        const [key, value] = entries[pos++], bytes = utf8.encode(value).length + rowAllowance;
         const old = rows.get(key);
         old.onsuccess = () => {
           total += bytes - (old.result?.bytes || 0);
-          rows.put({key,value,bytes,time:Date.now()});
+          rows.put({key,value,bytes,uses:countUses(old.result?.uses),time:Date.now()});
           next();
         };
       }
