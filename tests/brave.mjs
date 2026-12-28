@@ -44,16 +44,10 @@ const autoModrinth = process.argv.includes("--auto-modrinth");
 const modrinth = autoModrinth || process.argv.includes("--modrinth");
 const fixture=modrinth ? "https://modrinth.com/discover/mods?g=categories:neoforge&v=1.21.1&s=updated&page=3" : "http://fixture.example:"+server.address().port+"/article";
 const headed = autoModrinth || process.argv.includes("--menu");
+const mockNative='globalThis.calls=[]; globalThis.mockError=false; chrome.runtime.connectNative=()=>{let reply; let closed=false;return {onMessage:{addListener(f){reply=f}},onDisconnect:{addListener(){}},disconnect(){closed=true},postMessage(m){calls.push(m);setTimeout(()=>{if(!closed) reply(mockError?{id:m.id,error:"시험용 요청 제한",code:"rate_limit"}:{id:m.id,translations:m.items.map(x=>"번역 "+x.text),usage:{input:12,cached:0,output:6}})},15)}}}';
 let browser,control,exit;
-try {
-  await cp(path.join(root,"extension"),ext,{recursive:true});
-  if (!headed && !modrinth) await writeFile(path.join(ext,"cache-test.html"),"<!doctype html><title>Cache test</title>");
-  const manifestFile=path.join(ext,"manifest.json");
-  if (!headed) {
-    const m=JSON.parse(await readFile(manifestFile,"utf8"));
-    m.host_permissions=modrinth?["*://modrinth.com/*"]:["*://fixture.example/*","*://other.example/*"];
-    await writeFile(manifestFile,JSON.stringify(m));
-  }
+async function launch(restore=false) {
+  if (restore) await rm(path.join(profile,"DevToolsActivePort"),{force:true});
   const exe=process.env.BRAVE_EXE || path.join(process.env.LOCALAPPDATA,"BraveSoftware/Brave-Browser/Application/brave.exe");
   browser=spawn(exe,["--user-data-dir="+profile,"--disable-extensions-except="+ext,"--load-extension="+ext,
     "--remote-debugging-port=0","--remote-debugging-address=127.0.0.1","--no-first-run","--no-default-browser-check",
@@ -61,7 +55,7 @@ try {
     ...(modrinth?[]:["--host-resolver-rules=MAP fixture.example 127.0.0.1,MAP other.example 127.0.0.1,MAP * ~NOTFOUND"]),
     "--disable-features=BraveVPN,BraveNews",
     ...(headed?["--window-size=950,760","--window-position=40,40","--force-renderer-accessibility"]:["--headless=new"]),
-    fixture],{stdio:"ignore",windowsHide:!headed});
+    restore ? "--restore-last-session" : fixture],{stdio:"ignore",windowsHide:!headed});
   exit=new Promise(r=>browser.once("exit",r));
   const active=await until(()=>readFile(path.join(profile,"DevToolsActivePort"),"utf8").catch(()=>""),"Brave did not start");
   const [port,wsPath]=active.trim().split(/\r?\n/);
@@ -71,6 +65,71 @@ try {
   const worker=await connect((await find("service_worker","chrome-extension://"+id)).webSocketDebuggerUrl);
   await until(()=>worker.run("!!globalThis.chrome?.tabs"),"Extension worker did not initialize");
   const page=await connect((await find("page",modrinth?"https://modrinth.com/":fixture)).webSocketDebuggerUrl);
+  return {page,worker,targets,find};
+}
+async function closeBrowser() {
+  if(control) { await Promise.race([control.call("Browser.close").catch(()=>{}),pause(700)]);control.close(); }
+  if(browser && browser.exitCode===null){await Promise.race([exit,pause(2000)]); if(browser.exitCode===null) browser.kill();}
+  control=browser=null;
+}
+async function checkRestart() {
+  // Simulate a restored page finishing before its automatic script is registered.
+  const file=path.join(ext,"worker.js");
+  const gate=`
+    const registerScripts=chrome.scripting.registerContentScripts;
+    const ready=new Promise(resolve=>globalThis.allowRegister=resolve);
+    chrome.scripting.registerContentScripts=async specs=>{await ready; return registerScripts(specs);};
+  `;
+  await writeFile(file,mockNative+";\n"+gate+await readFile(file,"utf8"));
+  const saved={auto:true,sites:{"fixture.example":{policy:"always",noCache:true}}};
+  const translated=page=>page.run("document.querySelector('#one')?.textContent.startsWith('번역')");
+  const first=await launch();
+  const tab=await first.worker.run("chrome.tabs.query({active:true,lastFocusedWindow:true}).then(t=>t[0].id)");
+  await first.worker.run("chrome.storage.local.set({settings:"+JSON.stringify(saved)+"})");
+  const inject=()=>first.worker.run("chrome.scripting.executeScript({target:{tabId:"+tab+"},files:['content.js']})");
+  await inject();
+  await until(()=>translated(first.page),"Initial automatic translation missing");
+  await first.worker.run("chrome.tabs.sendMessage("+tab+",{op:'toggle',target:'ko'})");
+  await inject(); // A late startup check cannot undo the user's original-view choice.
+  assert.equal(await first.worker.run("chrome.tabs.sendMessage("+tab+",{op:'info'}).then(r=>r.active)"),false);
+  assert.equal(await translated(first.page),false);
+  assert.equal(await first.worker.run("chrome.storage.local.get('settings').then(r=>r.settings.auto)"),true);
+  await closeBrowser();
+
+  const second=await launch(true);
+  await until(()=>second.page.run("document.readyState==='complete' && !!document.querySelector('#one')").catch(()=>false),"Page not restored");
+  assert.equal(await translated(second.page),false);
+  await second.worker.run("allowRegister()");
+  await until(()=>translated(second.page),"Restored tab missed automatic translation after browser restart");
+  assert.equal(await second.worker.run("calls.length"),1);
+  await second.worker.run("chrome.storage.local.set({settings:"+JSON.stringify({...saved,auto:false})+"})");
+  await closeBrowser();
+
+  const third=await launch(true);
+  await until(()=>third.worker.run("chrome.scripting.getRegisteredContentScripts().then(s=>!s.length)"),"Disabled rule still registered");
+  await until(()=>third.page.run("document.readyState==='complete' && !!document.querySelector('#one')").catch(()=>false),"Second restore failed");
+  assert.equal(await translated(third.page),false);
+  assert.equal(await third.worker.run("calls.length"),0);
+  console.log("Brave restored automatic translation after temporary original view and respected saved auto-off.");
+}
+try {
+  await cp(path.join(root,"extension"),ext,{recursive:true});
+  if (!headed && !modrinth) await writeFile(path.join(ext,"cache-test.html"),"<!doctype html><title>Cache test</title>");
+  const manifestFile=path.join(ext,"manifest.json");
+  if (!headed) {
+    const m=JSON.parse(await readFile(manifestFile,"utf8"));
+    m.host_permissions=modrinth?["*://modrinth.com/*"]:["*://fixture.example/*","*://other.example/*"];
+    await writeFile(manifestFile,JSON.stringify(m));
+  }
+  if (process.argv.includes("--restart") && !headed && !modrinth) await checkRestart();
+  else await checkBrowser();
+} finally {
+  await closeBrowser();
+  server.close();
+  await rm(tmp,{recursive:true,force:true,maxRetries:10,retryDelay:200}).catch(e=>console.error(e.message));
+}
+async function checkBrowser() {
+  const {page,worker,targets,find}=await launch();
   console.log("Brave", (await control.call("Browser.getVersion")).product);
   if (!headed && !modrinth) {
     const url="chrome-extension://"+id+"/cache-test.html";
@@ -110,7 +169,7 @@ try {
     await control.call("Target.closeTarget",{targetId});
   }
   // Override transport only inside this disposable service worker. Shipping code has no alternate endpoint.
-  await worker.run('globalThis.calls=[]; globalThis.mockError=false; chrome.runtime.connectNative=()=>{let reply; let closed=false;return {onMessage:{addListener(f){reply=f}},onDisconnect:{addListener(){}},disconnect(){closed=true},postMessage(m){calls.push(m);setTimeout(()=>{if(!closed) reply(mockError?{id:m.id,error:"시험용 요청 제한",code:"rate_limit"}:{id:m.id,translations:m.items.map(x=>"번역 "+x.text),usage:{input:12,cached:0,output:6}})},15)}}}');
+  await worker.run(mockNative);
   if (modrinth) {
     const cards = '[href^="/mod/"]';
     await until(()=>page.run('document.querySelectorAll('+JSON.stringify(cards)+').length > 5'),"Mod list did not load",20000).catch(async e=>{
@@ -321,10 +380,5 @@ try {
     console.log("Saved site policy, persistent registration, automatic translation after reload, no-disk site, exclusion and removal of registration passed.");
     console.log("Automatic translation off by default, manual toggle, restore, exclusions, cache replay, dynamic DOM, cost cap, SPA navigation, sensitive page blocking, API failure, cache clear passed.");
   }
-} finally {
-  if(control) { await Promise.race([control.call("Browser.close").catch(()=>{}),pause(700)]);control.close(); }
-  if(browser && browser.exitCode===null){await Promise.race([exit,pause(2000)]); if(browser.exitCode===null) browser.kill();}
-  server.close();
-  await rm(tmp,{recursive:true,force:true,maxRetries:10,retryDelay:200}).catch(e=>console.error(e.message));
 }
 

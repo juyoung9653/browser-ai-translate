@@ -31,15 +31,29 @@ async function register() {
     if (registered.length) await chrome.scripting.updateContentScripts([spec]);
     else await chrome.scripting.registerContentScripts([spec]);
   }
+  return matches;
 }
-chrome.runtime.onInstalled.addListener(() => {
+async function resumeTabs(matches) {
+  if (!matches.length) return;
+  // Brave can restore a tab before registration finishes. content.js runs once
+  // per document, so a late injection also respects a recent original-view toggle.
+  const tabs = await chrome.tabs.query({url:matches,discarded:false});
+  await Promise.allSettled(tabs.filter(tab => !tab.incognito).map(tab =>
+    chrome.scripting.executeScript({target:{tabId:tab.id},files:scripts})));
+}
+function startup() {
+  return serial(register).then(resumeTabs).catch(console.error);
+}
+chrome.runtime.onInstalled.addListener(({reason}) => {
   chrome.contextMenus.removeAll(() => chrome.contextMenus.create({
     id:"toggle",title:"AI 페이지 번역 / 원문 복원 (&T)",contexts:["page","selection","link","image","video","audio","frame"],
     documentUrlPatterns:globalPatterns
   }));
+  // Extensions loaded from the command line get "install" on each launch.
+  if (reason === "install") return startup();
   serial(register).catch(console.error);
 });
-chrome.runtime.onStartup.addListener(() => serial(register).catch(console.error));
+chrome.runtime.onStartup.addListener(startup);
 chrome.permissions.onRemoved.addListener(() => serial(register).catch(console.error));
 chrome.permissions.onAdded.addListener(() => serial(register).catch(console.error));
 async function notice(id, message) {
