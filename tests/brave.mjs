@@ -42,7 +42,7 @@ const server=http.createServer((req,res)=>{res.setHeader("content-type","text/ht
 await new Promise(r=>server.listen(0,"127.0.0.1",r));
 const autoModrinth = process.argv.includes("--auto-modrinth");
 const modrinth = autoModrinth || process.argv.includes("--modrinth");
-const fixture=modrinth ? "https://modrinth.com/discover/mods?g=categories:neoforge&v=1.21.1&s=updated&page=3" : "http://fixture.example:"+server.address().port+"/article";
+const fixture=modrinth ? "https://modrinth.com/discover/mods?g=categories:neoforge&v=1.21.1&s=updated&m=100&page=3" : "http://fixture.example:"+server.address().port+"/article";
 const headed = autoModrinth || process.argv.includes("--menu");
 const mockNative='globalThis.calls=[]; globalThis.mockError=false; chrome.runtime.connectNative=()=>{let reply; let closed=false;return {onMessage:{addListener(f){reply=f}},onDisconnect:{addListener(){}},disconnect(){closed=true},postMessage(m){calls.push(m);setTimeout(()=>{if(!closed) reply(mockError?{id:m.id,error:"시험용 요청 제한",code:"rate_limit"}:{id:m.id,translations:m.items.map(x=>"번역 "+x.text),usage:{input:12,cached:0,output:6}})},15)}}}';
 let browser,control,exit;
@@ -52,7 +52,7 @@ async function launch(restore=false) {
   browser=spawn(exe,["--user-data-dir="+profile,"--disable-extensions-except="+ext,"--load-extension="+ext,
     "--remote-debugging-port=0","--remote-debugging-address=127.0.0.1","--no-first-run","--no-default-browser-check",
     "--disable-background-networking","--disable-component-update","--disable-sync","--disable-brave-update","--no-proxy-server",
-    ...(modrinth?[]:["--host-resolver-rules=MAP fixture.example 127.0.0.1,MAP other.example 127.0.0.1,MAP * ~NOTFOUND"]),
+    ...(modrinth?[]:["--host-resolver-rules=MAP fixture.example 127.0.0.1,MAP other.example 127.0.0.1,MAP modrinth.com 127.0.0.1,MAP * ~NOTFOUND"]),
     "--disable-features=BraveVPN,BraveNews",
     ...(headed?["--window-size=950,760","--window-position=40,40","--force-renderer-accessibility"]:["--headless=new"]),
     restore ? "--restore-last-session" : fixture],{stdio:"ignore",windowsHide:!headed});
@@ -71,6 +71,26 @@ async function closeBrowser() {
   if(control) { await Promise.race([control.call("Browser.close").catch(()=>{}),pause(700)]);control.close(); }
   if(browser && browser.exitCode===null){await Promise.race([exit,pause(2000)]); if(browser.exitCode===null) browser.kill();}
   control=browser=null;
+}
+async function checkIdle() {
+  const file=path.join(ext,"worker.js");
+  await writeFile(file,mockNative+";\n"+await readFile(file,"utf8"));
+  const {worker,page,targets,find}=await launch();
+  const tab=await worker.run("chrome.tabs.query({active:true,lastFocusedWindow:true}).then(t=>t[0].id)");
+  await worker.run("chrome.storage.local.set({settings:{auto:true,sites:{'fixture.example':{policy:'always',noCache:true}}}})");
+  await worker.run("chrome.scripting.executeScript({target:{tabId:"+tab+"},files:['content.js']})");
+  await until(()=>page.run("document.querySelector('#one').textContent.startsWith('번역')"),"Initial translation missing");
+  worker.close();
+  await until(async()=>!(await targets()).some(t=>t.type==="service_worker" && t.url.startsWith("chrome-extension://"+id)),
+    "Worker did not go idle",70000);
+  await page.run("document.querySelector('#two').textContent='Added after idle'");
+  await until(()=>page.run("document.querySelector('#two').textContent==='번역 Added after idle'"),"Translation stopped after idle");
+  assert.equal(await page.run("document.querySelector('#one').textContent"),"번역 A small blue bird");
+  const resumed=await connect((await find("service_worker","chrome-extension://"+id)).webSocketDebuggerUrl);
+  assert.deepEqual(await resumed.run("calls.flatMap(c=>c.items.map(i=>i.text))"),["Added after idle"]);
+  await until(()=>resumed.run("chrome.storage.local.get('activity').then(({activity})=>activity?.some(r=>r.event==='resume' && r.reason==='disconnected'))"),"Missing reconnection record");
+  resumed.close();
+  console.log("Brave resumed automatic translation after idle.");
 }
 async function checkRestart() {
   // Simulate a restored page finishing before its automatic script is registered.
@@ -118,10 +138,11 @@ try {
   const manifestFile=path.join(ext,"manifest.json");
   if (!headed) {
     const m=JSON.parse(await readFile(manifestFile,"utf8"));
-    m.host_permissions=modrinth?["*://modrinth.com/*"]:["*://fixture.example/*","*://other.example/*"];
+    m.host_permissions=modrinth?["*://modrinth.com/*"]:["*://fixture.example/*","*://other.example/*","*://modrinth.com/*"];
     await writeFile(manifestFile,JSON.stringify(m));
   }
-  if (process.argv.includes("--restart") && !headed && !modrinth) await checkRestart();
+  if (process.argv.includes("--idle") && !headed && !modrinth) await checkIdle();
+  else if (process.argv.includes("--restart") && !headed && !modrinth) await checkRestart();
   else await checkBrowser();
 } finally {
   await closeBrowser();
@@ -302,12 +323,26 @@ async function checkBrowser() {
     await until(async()=>!(await send("info")).active,"sensitive route did not stop translation");
     await page.run('history.pushState({}, "", "/article");');
     await until(()=>displays("#one"),"SPA auto-resume failed");
+    await page.run('document.body.insertAdjacentHTML("beforeend","<input id=password type=password>")');
+    await until(async()=>!(await send("info")).active,"Sensitive field did not pause translation");
+    await page.run("document.querySelector('#password').remove()");
+    await until(()=>displays("#one"),"Translation did not resume after a sensitive field disappeared");
     await worker.run("globalThis.mockError=true");
     await page.run('document.body.insertAdjacentHTML("beforeend","<p>A previously unseen error fixture</p>")');
     await until(async()=>(await send("info")).status.includes("제한"),"failure handling failed");
     const popupURL="chrome-extension://"+id+"/popup.html";
     await control.call("Target.createTarget",{url:popupURL,background:true});
     const popup=await connect((await find("page",popupURL)).webSocketDebuggerUrl);
+    await until(()=>popup.run("!!document.querySelector('#activityPanel')?.ontoggle"),"Activity panel unavailable");
+    const activity=await popup.run("chrome.storage.local.get('activity').then(r=>r.activity)");
+    for (const [event,reason] of [["stop","manual"],["error","budget"],["stop","field"],["resume","field"],["error","rate_limit"]])
+      assert.ok(activity.some(r=>r.event===event && r.reason===reason),"Missing "+event+" "+reason);
+    assert.ok(activity.filter(r=>r.reason==="field").every(r=>!("host" in r || "tabId" in r)));
+    assert.doesNotMatch(JSON.stringify(activity),/article|login|blue bird|fixture.example|시험용/);
+    await popup.run("document.querySelector('#activityPanel').open=true");
+    await until(()=>popup.run("document.querySelector('#activity').textContent.includes('요청이 너무 많음')"),"Missing failure in popup");
+    await popup.run("document.querySelector('#clearActivity').click()");
+    await until(()=>popup.run("document.querySelector('#activity').textContent==='기록이 없습니다.'"),"Activity did not clear");
     assert.equal((await popup.run("chrome.runtime.sendMessage({op:'clear'})")).ok,true);
     const view=await popup.run("chrome.runtime.sendMessage({op:'view',tabId:"+tab+"})");
     assert.equal(view.bytes,0);assert.ok(view.u.cost>0);assert.equal(view.info.host,"fixture.example");
@@ -361,6 +396,12 @@ async function checkBrowser() {
     assert.equal(await worker.run("(async()=> (await chrome.scripting.getRegisteredContentScripts())[0].matches[0])()"),"*://fixture.example/*");
     await page.call("Page.reload");
     await until(()=>displays("#one"),"registered auto script failed after reload");
+    await page.run("document.documentElement.lang='ko'; history.pushState({}, '', '/translated')");
+    await until(()=>worker.run("chrome.storage.local.get('activity').then(r=>r.activity[0]?.reason==='target')"),"Target language not skipped");
+    assert.equal((await send("info")).active,false);
+    await page.run("document.documentElement.lang='en'");
+    await until(()=>displays("#one"),"Page language changed without automatic resumption");
+    await until(()=>worker.run("chrome.storage.local.get('activity').then(r=>r.activity[0]?.reason==='language' && r.activity[0]?.event==='resume')"),"Missing language recovery record");
     assert.equal((await ui("view")).bytes,0);
     const otherUrl = fixture.replace("fixture.example","other.example");
     await control.call("Target.createTarget",{url:otherUrl,background:true});
@@ -377,6 +418,52 @@ async function checkBrowser() {
     other.close();
     assert.ok((await ui("toggle")).error.includes("제외"));
     assert.equal(await worker.run("(async()=> (await chrome.scripting.getRegisteredContentScripts()).length)()"),0);
+    // The host resolver maps this address to our local fixture. Real Modrinth
+    // summaries can be just a few words, even when the UI stays in Korean.
+    const listing="http://modrinth.com:"+server.address().port+"/discover/mods?m=100&page=3";
+    await page.call("Page.navigate",{url:listing});
+    await until(()=>page.run("location.href==="+JSON.stringify(listing)+" && !!document.querySelector('#one')").catch(()=>false),"Local Modrinth fixture unavailable");
+    await page.run("document.documentElement.lang='ko-KR'");
+    await worker.run("chrome.scripting.executeScript({target:{tabId:"+tab+"},files:['content.js']}).then(()=>true)");
+    assert.equal((await ui("save",{host:"modrinth.com",values,policy:"always",noCache:true})).ok,true);
+    await until(async()=>(await send("info")).active,"Modrinth summary translation did not start");
+    const beforeMixed=await worker.run("calls.length");
+    const firstEnglish="Leave the mark!";
+    const nextEnglish="Open your world. Let friends hop in.";
+    const newCalls=()=>worker.run("calls.slice("+beforeMixed+").flatMap(c=>c.items)");
+    await page.run(`document.body.insertAdjacentHTML("beforeend",'<section><p>모드 검색 결과</p><p class=project-card-summary id=summary>한국어 모드 설명입니다.</p><p hidden class=project-card-summary>${firstEnglish}</p><p class=project-card-summary>Minecraft NeoForge 모드를 사용하는 방법을 안내합니다.</p></section>')`);
+    await pause(200);
+    assert.deepEqual(await newCalls(),[]);
+    assert.equal((await send("info")).active,true);
+    const summary=text=>page.run("document.querySelector('#summary').textContent="+JSON.stringify(text));
+    await summary(firstEnglish);
+    await until(()=>displays("#summary"),"English description missed after Korean page check");
+    assert.deepEqual(await newCalls(),[{text:firstEnglish,context:""}]);
+    await page.run(`history.pushState({}, '', '?m=100&page=4'); document.querySelector('#summary').replaceWith(Object.assign(document.createElement('p'),{id:'summary',className:'project-card-summary',textContent:${JSON.stringify(nextEnglish)}}))`);
+    await until(()=>page.run('document.querySelector("#summary").textContent==="번역 '+nextEnglish+'"'),"Replacement English description missed");
+    assert.deepEqual(await newCalls(),[{text:firstEnglish,context:""},{text:nextEnglish,context:""}]);
+    assert.equal(await displays("#one"),false);
+    await until(()=>worker.run("chrome.storage.local.get('activity').then(r=>r.activity[0]?.reason==='modSummaries')"),"Missing summary translation record");
+    await page.run('document.body.insertAdjacentHTML("beforeend","<input id=password type=password>")');
+    await until(async()=>!(await send("info")).active,"Sensitive field did not stop summary translation");
+    await summary(firstEnglish);
+    await pause(250);
+    assert.equal((await newCalls()).length,2);
+    await page.run("document.querySelector('#password').remove()");
+    await until(()=>displays("#summary"),"Mixed translation did not resume after password removal");
+    await send("toggle",{target:"ko"});
+    await summary(nextEnglish);
+    await pause(250);
+    assert.equal((await newCalls()).length,3,"User's original view was undone");
+    assert.equal(await displays("#summary"),false);
+    await send("refresh");
+    await until(()=>displays("#summary"),"English description missed during initial scan");
+    assert.equal((await newCalls()).length,4);
+    await page.run("document.documentElement.lang='en'");
+    await until(()=>displays("#one"),"Page language changed without automatic resumption");
+    await until(()=>worker.run("chrome.storage.local.get('activity').then(r=>r.activity[0]?.reason==='language' && r.activity[0]?.event==='resume')"),"Missing language recovery record");
+    assert.equal((await newCalls()).filter(i=>i.text===nextEnglish).length,2,"Late lang update resent a translated description");
+    console.log("Korean UI, delayed and replaced English descriptions, privacy, restoration and language changes passed.");
     console.log("Saved site policy, persistent registration, automatic translation after reload, no-disk site, exclusion and removal of registration passed.");
     console.log("Automatic translation off by default, manual toggle, restore, exclusions, cache replay, dynamic DOM, cost cap, SPA navigation, sensitive page blocking, API failure, cache clear passed.");
   }

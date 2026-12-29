@@ -1,4 +1,5 @@
 import {models,languages,hasAutoScope} from "./policy.js";
+import {actions,reasons} from "./activity.js";
 const $ = id => document.getElementById(id);
 const tell = msg => { $("status").textContent = msg; };
 const money = n => "$" + n.toFixed(4);
@@ -99,6 +100,33 @@ $("toggle").onclick = async () => {
 };
 $("clear").onclick = async () => {
   try { await call("clear"); $("size").textContent = "저장한 번역 0 MiB"; tell("캐시를 삭제했습니다."); } catch(e){ tell(e.message); }
+};
+const stamp = new Intl.DateTimeFormat("ko-KR",{dateStyle:"short",timeStyle:"medium",hour12:false});
+function showActivity(rows = []) {
+  $("clearActivity").disabled = !rows.length;
+  $("activity").replaceChildren(...rows.map(({time,event,reason,tabId,host}) => {
+    const row = document.createElement("p"), title = document.createElement("strong");
+    let label = reasons[reason];
+    if (event === "resume" && reason === "field") label = "민감한 입력란 사라짐";
+    if (event === "resume" && reason === "disconnected") label = "번역 연결 복구";
+    if (event === "error" && reason === "check") label = "자동 번역 조건 확인 실패";
+    if (event === "stop" && reason === "manual") label = "직접 원문 복원";
+    title.textContent = actions[event] + " · " + label;
+    row.append(title,[stamp.format(time),tabId === undefined ? "" : "탭 "+tabId,host].filter(Boolean).join(" · "));
+    return row;
+  }));
+  if (!rows.length) $("activity").textContent = "기록이 없습니다.";
+}
+$("activityPanel").ontoggle = async () => {
+  if (!$("activityPanel").open) return;
+  try { showActivity((await chrome.storage.local.get("activity")).activity); }
+  catch { $("activity").textContent = "기록을 읽을 수 없습니다."; }
+};
+chrome.storage.local.onChanged.addListener(changes => {
+  if (changes.activity && $("activityPanel").open) showActivity(changes.activity.newValue);
+});
+$("clearActivity").onclick = async () => {
+  try { await call("clearActivity"); } catch { $("activity").textContent = "기록을 지우지 못했습니다."; }
 };
 $("api").onclick = async () => {
   $("api").disabled = true; $("apiState").textContent = "확인 중…";

@@ -23,7 +23,7 @@ function reserve(amount, signal) {
     if (signal.aborted) throw stopped();
     const [u, s] = await Promise.all([usage(), settings()]);
     if (u.cost + u.held + amount > s.budget)
-      throw Error("예상 비용이 사용 상한에 닿았습니다. 설정에서 누적 비용과 상한을 확인하세요.");
+      throw Object.assign(Error("예상 비용이 사용 상한에 닿았습니다. 설정에서 누적 비용과 상한을 확인하세요."),{code:"budget"});
     u.held += amount;
     await chrome.storage.local.set({ledger:u});
   });
@@ -115,8 +115,8 @@ async function requestOnce(s,items,signal) {
   const outputError = reply.code === "invalid" && (reply.error === "번역 개수 또는 응답 형식이 맞지 않습니다." ||
     reply.error === "번역 응답 형식을 확인할 수 없습니다.");
   const known = await settle(amount,s.model,reply,outputError);
-  if (reply.error && !outputError) throw Error(reply.error);
-  if (!known) throw Error("번역 사용량을 확인할 수 없습니다.");
+  if (reply.error && !outputError) throw Object.assign(Error(reply.error),{code:reply.code});
+  if (!known) throw Object.assign(Error("번역 사용량을 확인할 수 없습니다."),{code:"uncertain"});
   if (outputError || !Array.isArray(reply.translations) || reply.translations.length !== items.length) return null;
   const markers = text => (text.match(/⟦L\d+⟧/gu) || []).sort().join("|");
   return reply.translations.map((value,i) =>

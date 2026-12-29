@@ -10,13 +10,25 @@ import {basename, dirname, join, resolve} from "node:path";
 const script = await readFile(new URL("../extension/content.js", import.meta.url), "utf8");
 function fixture() {
   const listeners = [];
-  const state = window.fixture = {begins: [], items: [], batches: [], activeBatches: 0, maxBatches: 0, auto: false, notices: []};
+  const state = window.fixture = {begins: [], items: [], batches: [], activeBatches: 0, maxBatches: 0, auto: false, notices: [], activity: []};
   let runtime = {
     id: "mock",
     onMessage: {addListener(fn) { listeners.push(fn); }},
-    async sendMessage(msg) {
+    sendMessage(msg) {
+      if (msg.op === "activity") {
+        if (state.logError) throw Error("Unavailable");
+        state.activity.push(msg);
+      }
       if (msg.op === "notice") state.notices.push(msg.error);
-      if (msg.op === "hello") return {auto: state.auto && !msg.sensitive, target: "ko"};
+      if (msg.op === "hello") {
+        if (state.helloFails) { state.helloFails--; return Promise.reject(Error("Unavailable")); }
+        state.checks = (state.checks || 0) + 1;
+        const lang = msg.lang || state.detected;
+        const skipReason = !state.auto ? "disabled" : msg.sensitive ? "field" : lang === "ko" ? "target" :
+          !lang ? "unknown" : lang !== "en" ? "scope" : "";
+        return Promise.resolve({auto: !skipReason, target: "ko", skipReason, lang, always:state.always});
+      }
+      return Promise.resolve();
     },
     connect() {
       let closed = false, callback;
@@ -138,8 +150,79 @@ async function verify() {
     password.type = "password";
     nested.append(password);
     await until(() => !state.send("info").active && node.data === "New article", "Password stopped auto");
+    const second = password.cloneNode();
+    document.body.append(second);
+    password.remove();
+    await sleep(200);
+    check(!state.send("info").active, "Resumed with a remaining sensitive field");
+    second.type = "text";
+    await until(() => node.data.startsWith("번역"), "Auto did not resume after the last password field");
+    check(state.activity.at(-1).event === "resume" && state.activity.at(-1).reason === "field", "Missing field recovery log");
+    state.logError = true;
+    state.send("toggle");
+    check(node.data === "New article", "Logging failure blocked restoration");
+    state.logError = false;
+    nested.append(password);
+    state.send("refresh");
+    await until(() => state.activity.at(-1).event === "skip" && state.activity.at(-1).reason === "field", "Missing initial privacy skip");
+    password.remove();
+    await until(() => node.data.startsWith("번역"), "Initial password field blocked later translation");
+    state.send("toggle");
+    state.helloFails = 1;
+    state.send("refresh");
+    await until(() => node.data.startsWith("번역"), "Transient automatic check failure");
+    check(state.activity.at(-1).reason === "check", "Missing check recovery log");
+    nested.append(password);
+    await until(() => !state.send("info").active, "Password did not pause auto again");
     state.send("toggle");
     check(state.begins.at(-1).sensitive && state.begins.at(-1).manual, "Manual private begin");
+    state.send("toggle");
+    password.remove();
+    await sleep(250);
+    check(!state.send("info").active, "Reenabled after user restored original");
+    const root = document.documentElement;
+    root.lang = "ko";
+    state.send("refresh");
+    await until(() => state.activity.at(-1).reason === "target", "Missing target skip");
+    const checked = state.checks;
+    root.lang = "ko-KR";
+    await sleep(200);
+    check(checked === state.checks, "Same language retriggered translation");
+    root.lang = "";
+    await until(() => state.activity.at(-1).reason === "unknown", "Missing unknown skip");
+    root.lang = "fr";
+    await until(() => state.activity.at(-1).reason === "scope", "Missing scope skip");
+    root.lang = "en";
+    await until(() => node.data.startsWith("번역"), "Language change missed after skip");
+    state.send("toggle");
+    root.lang = "ko";
+    await sleep(200);
+    check(checked + 3 === state.checks, "Language watcher survived manual restoration");
+    state.send("refresh");
+    root.lang = "en";
+    await until(() => node.data.startsWith("번역"), "Language changed while hello was pending");
+    check(checked + 5 === state.checks, "Repeated automatic language check");
+    state.send("toggle");
+    root.lang = "";
+    state.detected = "ko";
+    state.send("refresh");
+    await until(() => state.activity.at(-1).reason === "target", "Missing initially detected target");
+    state.detected = "en";
+    await sleep(600);
+    await until(() => node.data.startsWith("번역"), "Late language detection missed");
+    check(state.activity.at(-1).event === "resume" && state.activity.at(-1).reason === "language", "Missing language recovery log");
+    state.send("toggle");
+    state.always = true;
+    root.lang = "ko";
+    const before = state.checks;
+    state.send("refresh");
+    await sleep(2250);
+    check(before + 2 === state.checks && !state.send("info").active, "Repeated checks on target page");
+    root.lang = "en";
+    await until(() => node.data.startsWith("번역"), "Late language change after second check");
+    state.send("toggle");
+    nested.append(password);
+    state.send("toggle");
     state.auto = false;
     history.pushState({}, "", "/next");
     await until(() => !state.send("info").active, "SPA route");

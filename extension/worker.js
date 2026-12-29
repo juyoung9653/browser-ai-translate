@@ -1,6 +1,7 @@
 import {settings, models, languages, automatic, sensitiveUrl, webUrl, langCode, hasAutoScope} from "./policy.js";
 import {translate, nativeRequest, usage} from "./translate.js";
 import {cacheBytes, changeCache} from "./cache.js";
+import {clearActivity, failures, recordActivity} from "./activity.js";
 
 const scripts = ["content.js"], pages = new Set();
 const sitePattern = name => "*://" + name + "/*";
@@ -99,8 +100,23 @@ chrome.commands.onCommand.addListener(async (name,tab) => {
 async function language(tabId, supplied) {
   return langCode(supplied) || langCode(await chrome.tabs.detectLanguage(tabId).catch(()=>""));
 }
-function canTranslate(s, {url, lang, privatePage, manual}) {
+// A Korean Modrinth UI doesn't tell us the language of individual mod summaries.
+// Only an explicit site rule can authorize this exception, never a language rule.
+function modSummaries(s,url,lang) {
+  return lang === "ko" && s.target === "ko" && url.hostname === "modrinth.com" &&
+    /^\/discover\/mods\/?$/.test(url.pathname) && s.sites[url.hostname]?.policy === "always";
+}
+function canTranslate(s, {url, lang, privatePage, manual, summariesOnly}) {
+  if (summariesOnly) return modSummaries(s,url,lang) && automatic(s,url,"",privatePage);
   return s.sites[url.hostname]?.policy !== "exclude" && (manual || automatic(s,url,lang,privatePage));
+}
+function skipReason(s,url,lang,incognito,field) {
+  if (automatic(s,url,lang,incognito)) return field ? "field" : "";
+  if (!s.auto) return "disabled";
+  if (incognito || sensitiveUrl(url)) return "private";
+  if (s.sites[url.hostname]?.policy === "exclude") return "excluded";
+  if (lang === s.target) return "target";
+  return lang && lang !== "und" ? "scope" : "unknown";
 }
 function sitePolicy(s, host) {
   const policy = s.sites[host]?.policy || "default";
@@ -121,7 +137,7 @@ chrome.runtime.onConnect.addListener(port => {
     const privatePage = !!(msg.sensitive || sender.tab.incognito || sensitiveUrl(current));
     const [s,lang] = await Promise.all([settings(),language(page.id,msg.lang)]);
     page.settings ??= s; // A save during language detection may already have supplied newer settings.
-    return {url:current,lang,privatePage,manual:!!msg.manual};
+    return {url:current,lang,privatePage,manual:!!msg.manual,summariesOnly:!!msg.summariesOnly};
   }
   port.onMessage.addListener(async msg => {
     if (msg.op === "begin" && !page.ready) { page.ready = begin(msg); page.ready.catch(()=>{}); return; }
@@ -136,7 +152,8 @@ chrome.runtime.onConnect.addListener(port => {
       const translations = await translate(s,msg.items,url.hostname,persist,controller.signal);
       reply({id:msg.id,translations});
     } catch(e) {
-      reply({id:msg.id,error:e.message});
+      const reason = typeof e.code === "string" && Object.hasOwn(failures,e.code) ? e.code : "batch";
+      reply({id:msg.id,error:e.message,reason});
       if (!controller.signal.aborted) await notice(page.id,e.message);
     } finally { busy--; }
   });
@@ -181,6 +198,9 @@ async function save(msg) {
       !await chrome.permissions.contains({origins:[sitePattern(host)]})) throw Error("이 사이트에 대한 접근을 허용하세요.");
   await chrome.storage.local.set({settings:updated});
   for (const page of pages) page.settings = updated;
+  if (s.auto !== updated.auto || (next.auto && !updated.auto))
+    await recordActivity(tab,{event:updated.auto ? "autoOn" : "autoOff",
+      reason:next.auto && !updated.auto ? "empty" : "settings"});
   const translationChanged = s.model !== updated.model || s.effort !== effort || s.target !== updated.target;
   const globalRulesChanged = (s.auto && s.all) !== (updated.auto && updated.all) ||
     [...new Set([...s.langs,...updated.langs])].some(lang =>
@@ -211,7 +231,14 @@ chrome.runtime.onMessage.addListener((msg,sender,respond) => {
       if (msg.op === "hello") {
         const s = await settings();
         const lang = s.auto ? await language(sender.tab.id,msg.lang) : langCode(msg.lang);
-        return {auto:automatic(s,url,lang,msg.sensitive || sender.tab.incognito),target:s.target,lang};
+        const summariesOnly = modSummaries(s,url,lang);
+        const reason = skipReason(s,url,summariesOnly ? "" : lang,sender.tab.incognito,msg.sensitive);
+        return {auto:!reason,skipReason:reason,target:s.target,lang,summariesOnly,always:s.sites[url.hostname]?.policy === "always"};
+      }
+      if (msg.op === "activity") {
+        if (sensitiveUrl(webUrl(sender.url))) msg.sensitive = true;
+        await recordActivity(sender.tab,msg,url);
+        return {};
       }
       if (msg.op === "notice") { await notice(sender.tab.id,msg.error); return {}; }
     }
@@ -236,6 +263,7 @@ chrome.runtime.onMessage.addListener((msg,sender,respond) => {
         return serial(()=>save(msg));
       }
       case "clear": await changeCache([],0,undefined,true); return {ok:true};
+      case "clearActivity": await clearActivity(); return {ok:true};
       case "models": {
         const result = await nativeRequest({op:"models"});
         if (result.error) return result;

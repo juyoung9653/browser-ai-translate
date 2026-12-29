@@ -36,6 +36,11 @@
     <details><summary>저장한 사이트와 언어</summary><div id="rules"></div><div id="langs"></div></details>
     <div class="footer"><button type="button" id="keys">단축키 설정 ↗</button><button id="save" type="submit">설정 저장</button></div>
   </form>
+  <details id="activityPanel">
+    <summary>최근 번역 기록</summary>
+    <div class="row"><span>이 브라우저에 최대 100건</span><button type="button" id="clearActivity">기록 지우기</button></div>
+    <div id="activity"></div>
+  </details>
 </main>
 <script type="module" src="popup.js"></script>
 </html>

@@ -13,4 +13,7 @@ input[type=checkbox]{accent-color:var(--green);margin:0;width:16px;height:16px}i
 select{max-width:73%}
 details,.footer{border-top:1px solid var(--line);padding:10px 0} summary{cursor:pointer} .footer{padding-bottom:0}
 #status:empty,#apiState:empty{display:none} #status:not(:empty){background:var(--tint);padding:7px;border-radius:5px} [hidden]{display:none}
+#activityPanel{margin-top:12px} #activityPanel .row,#activity{font-size:13px}
+#activity{max-height:240px;overflow:auto;overflow-wrap:anywhere}
+#activity p{margin:0 0 8px} #activity strong{display:block;font-size:13px;color:var(--ink)}
 

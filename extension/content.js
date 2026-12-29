@@ -19,9 +19,17 @@
   let route = location.href;
   let revision = 0;
   let status = "";
+  let waitObserver, retryTimer, loadTimer;
   // Only changed, live text nodes need a strong reference for restoration.
   const painted = new Map();
   const watched = new Map();
+
+  async function activity(event, reason, sensitive) {
+    try {
+      sensitive ??= pageInfo().sensitive;
+      await chrome.runtime.sendMessage({op:"activity", event, reason, path:location.pathname, sensitive});
+    } catch {} // Logging must not interrupt restoration, even during an extension reload.
+  }
 
   // TreeWalker stays within one DOM tree. Visit each open shadow tree separately.
   function* trees(root) {
@@ -36,15 +44,16 @@
     }
   }
 
+  function pageLanguage() {
+    return (document.documentElement?.lang || "").trim().toLowerCase().match(/^[a-z]{2,3}(?=$|[-_])/)?.[0] || "";
+  }
+
   function pageInfo(scopes = session ? watched.keys() : trees(document)) {
     let sensitive = false;
     for (const tree of scopes) {
       if (tree.querySelector(privateFields)) { sensitive = true; break; }
     }
-    return {
-      lang: (document.documentElement?.lang || "").trim().toLowerCase().match(/^[a-z]{2,3}(?=$|[-_])/)?.[0] || "",
-      sensitive
-    };
+    return {lang:pageLanguage(), sensitive};
   }
 
   function mask(text) {
@@ -193,19 +202,30 @@
     clearTimeout(old.timer);
     clearTimeout(old.scrollTimer);
     clearTimeout(old.discoveryTimer);
-    old.port.disconnect();
+    old.port?.disconnect();
   }
 
-  function stop() {
+  function cancelWait() {
+    waitObserver?.disconnect();
+    waitObserver = null;
+    clearTimeout(retryTimer);
+    clearTimeout(loadTimer);
+    removeEventListener("load", checkAfterLoad);
+  }
+
+  function stop(reason) {
     revision++;
+    cancelWait();
+    if (session || painted.size) activity("stop", reason, session?.sensitive || session?.passwordAdded || undefined);
     close();
     for (const node of painted.keys()) restoreNode(node);
     unwatchAll();
     status = "";
   }
 
-  function fail(s, reason) {
+  function fail(s, reason, code = "batch") {
     if (s !== session) return;
+    activity("error", code);
     close();
     if (!painted.size) unwatchAll();
     status = String(reason || "번역 연결이 끊겼습니다.").slice(0, 400);
@@ -245,7 +265,7 @@
 
   function receive(s, message) {
     if (s !== session || !checkPage(s)) return;
-    if (message.error) return fail(s, message.error);
+    if (message.error) return fail(s, message.error, message.reason);
     const batch = s.sent.get(message.id);
     if (!batch) return;
     try {
@@ -360,6 +380,10 @@
     if (saved?.shown === node.data || s.seen.get(node)?.original === node.data) return null;
     if (saved) painted.delete(node);
     if (!/\p{L}/u.test(node.data)) return null;
+    // Modrinth localizes the interface independently of user-written summaries.
+    // Short descriptions are often too short for reliable language detection.
+    if (s.summariesOnly && (!node.parentElement?.closest(".project-card-summary") ||
+        /\p{Script=Hangul}/u.test(node.data))) return null;
     if (position === 1 && !takeBelow) {
       s.below.add(node);
       return null;
@@ -413,7 +437,7 @@
       const part = record.parts[record.next];
       if (part.value === null) {
         const {text} = part;
-        if (!contexts.has(record)) contexts.set(record, contextFor(record.node, styles));
+        if (!contexts.has(record)) contexts.set(record, s.summariesOnly ? "" : contextFor(record.node, styles));
         const context = contexts.get(record);
         const key = JSON.stringify([text, context]);
         const listener = {record, part};
@@ -431,6 +455,10 @@
     }
     if (!checkPage(s)) return;
     if (batch.length) {
+      if (!s.port) {
+        openPort(s);
+        activity("resume", "disconnected");
+      }
       const id = ++s.sequence;
       s.sent.set(id, batch);
       s.port.postMessage({op: "batch", id, items: batch.map(({text, context}) => ({text, context}))});
@@ -446,42 +474,119 @@
     }
     if (!s.sensitive && s.passwordAdded) {
       const {manual, target} = s;
-      stop();
+      stop("field");
       if (manual) start(true, target);
+      else waitForField();
       return false;
+    }
+    if (s.summariesOnly && pageLanguage() && pageLanguage() !== s.target) {
+      // A late language update can broaden the same site session. Preserve its
+      // pending requests and painted text instead of paying to translate twice.
+      s.lang = pageLanguage();
+      s.summariesOnly = false;
+      addRoot(s, document.body, true);
+      activity("resume", "language");
     }
     return true;
   }
 
-  function start(manual, target, detectedLang) {
-    if (session) return;
-    const scopes = [...trees(document)];
-    const info = pageInfo(scopes);
-    if (!manual && info.sensitive) return;
-    const port = chrome.runtime.connect({name: "page"});
-    const s = {port, manual, target, sensitive: info.sensitive, seen: new WeakMap(), scans: new Map(), again: new Set(), priority: new Set(),
-      below: new Set(), cache: new Map(), pending: new Map(), sent: new Map(), sequence: 0, skipped: 0, current: null, timer: 0, scrollTimer: 0};
-    session = s;
-    status = "";
-    for (const tree of scopes) watch(tree);
-    discoverLater(s);
+  function openPort(s) {
+    const port = s.port = chrome.runtime.connect({name: "page"});
     port.onMessage.addListener(msg => receive(s, msg));
     port.onDisconnect.addListener(() => {
       const reason = chrome.runtime.lastError?.message;
-      if (s === session) fail(s, reason);
+      if (s !== session || port !== s.port) return;
+      // Brave may suspend an idle worker. Wake it only for new text, never
+      // replay a batch whose usage or response is unknown.
+      s.port = null;
+      if (s.sent.size) fail(s, reason, "disconnected");
     });
-    port.postMessage({op: "begin", manual, path: location.pathname, ...info, lang: info.lang || detectedLang || ""});
+    port.postMessage({op: "begin", manual:s.manual, path:location.pathname, sensitive:s.sensitive, lang:s.lang, summariesOnly:s.summariesOnly});
+  }
+
+  function start(manual, target, detectedLang, reason = manual ? "manual" : "auto", summariesOnly = false) {
+    if (session) return;
+    cancelWait();
+    const scopes = [...trees(document)];
+    const info = pageInfo(scopes);
+    if (!manual && info.sensitive) {
+      activity("skip", "field", true);
+      waitForField();
+      return;
+    }
+    const s = {manual, target, lang:info.lang || detectedLang || "", sensitive: info.sensitive, seen: new WeakMap(), scans: new Map(), again: new Set(), priority: new Set(),
+      summariesOnly,
+      below: new Set(), cache: new Map(), pending: new Map(), sent: new Map(), sequence: 0, skipped: 0, current: null, timer: 0, scrollTimer: 0};
+    openPort(s);
+    session = s;
+    status = "";
+    activity(["field","check","return","language"].includes(reason) ? "resume" : "start", summariesOnly ? "modSummaries" : reason, info.sensitive);
+    for (const tree of scopes) watch(tree);
+    discoverLater(s);
     addRoot(s, document.body);
     visibleFirst(s);
   }
 
-  async function refresh() {
+  // Watch one blocking field at a time, including removal of a shadow host.
+  // Once all fields are gone, ask the worker to check the current rules again.
+  function waitForField() {
+    waitObserver?.disconnect();
+    for (const tree of trees(document)) {
+      const field = tree.querySelector(privateFields);
+      if (!field) continue;
+      waitObserver = new MutationObserver(() => {
+        if (!field.isConnected || !field.matches(privateFields)) waitForField();
+      });
+      waitObserver.observe(field, {attributes:true, attributeFilter:["type","autocomplete"]});
+      for (let root = tree; root; root = root.host?.getRootNode())
+        waitObserver.observe(root, {childList:true, subtree:true});
+      return;
+    }
+    retryTimer = setTimeout(() => void refresh("field"), 150);
+  }
+
+  function checkAfterLoad() {
+    loadTimer = setTimeout(() => void refresh("language"), 1000);
+  }
+
+  function waitForLanguage(lang, recheck) {
+    function changed() {
+      clearTimeout(retryTimer);
+      if (pageLanguage() !== lang) retryTimer = setTimeout(() => void refresh("language"), 150);
+    }
+    waitObserver = new MutationObserver(changed);
+    waitObserver.observe(document.documentElement, {attributes:true, attributeFilter:["lang"]});
+    changed(); // The page may already have changed language while hello was pending.
+    if (recheck) {
+      if (document.readyState === "complete") checkAfterLoad();
+      else addEventListener("load", checkAfterLoad, {once:true});
+    }
+  }
+
+  async function refresh(reason = "auto") {
     const mark = ++revision;
     if (session || painted.size) return;
+    cancelWait();
     try {
-      const reply = await chrome.runtime.sendMessage({op: "hello", path: location.pathname, ...pageInfo()});
-      if (mark === revision && reply?.auto && !session && location.href === route) start(false, reply.target, reply.lang);
-    } catch {}
+      const info = pageInfo();
+      const reply = await chrome.runtime.sendMessage({op: "hello", path: location.pathname, ...info});
+      if (mark !== revision || session || location.href !== route) return;
+      if (typeof reply?.auto !== "boolean") throw Error();
+      if (reply.auto && info.lang !== pageLanguage()) retryTimer = setTimeout(() => void refresh("language"), 150);
+      else if (reply.auto) start(false, reply.target, reply.lang, reason, reply.summariesOnly);
+      else if (reply.skipReason) {
+        activity("skip", reply.skipReason, info.sensitive);
+        if (reply.skipReason === "field") waitForField();
+        else if (["target","unknown","scope"].includes(reply.skipReason)) {
+          const mayChange = !info.lang || (reply.always && reply.skipReason === "target");
+          waitForLanguage(info.lang, mayChange && reason !== "language" && reason !== "check");
+        }
+      }
+    } catch {
+      if (mark !== revision || session) return;
+      activity("error", "check");
+      if (reason !== "check") retryTimer = setTimeout(() => void refresh("check"), 500);
+    }
   }
 
   function routeChanged() {
@@ -493,8 +598,8 @@
       // Replaced card nodes reject stale replies in apply(); other navigations recheck policy.
       if (old.search === next.search || sameListing(old,next)) return;
     }
-    stop();
-    void refresh();
+    stop("route");
+    void refresh("route");
   }
   function sameListing(old, next) {
     for (const url of [old,next]) {
@@ -609,7 +714,7 @@
     if (!session && !painted.size) unwatchAll();
   }
   const observation = {subtree: true, childList: true, characterData: true, attributes: true,
-    attributeFilter: ["hidden", "aria-hidden", "inert", "contenteditable", "class", "style", "role", "translate", "open", "slot", "name", "type", "autocomplete"]};
+    attributeFilter: ["hidden", "aria-hidden", "inert", "contenteditable", "class", "style", "role", "translate", "open", "slot", "name", "type", "autocomplete", "lang"]};
   addEventListener("scroll", () => {
     const s = session;
     if (!s || s.scrollTimer) return;
@@ -618,24 +723,24 @@
   window.navigation?.addEventListener("currententrychange", routeChanged);
   addEventListener("popstate", routeChanged);
   addEventListener("hashchange", routeChanged);
-  addEventListener("pagehide", stop);
-  addEventListener("pageshow", event => { if (event.persisted) void refresh(); });
+  addEventListener("pagehide", () => stop("leave"));
+  addEventListener("pageshow", event => { if (event.persisted) void refresh("return"); });
   chrome.runtime.onMessage.addListener((msg, sender, respond) => {
     if (sender.id !== chrome.runtime.id) return;
     switch (msg.op) {
       case "toggle":
         revision++;
-        if (session || painted.size) stop();
+        if (session || painted.size) stop("manual");
         else start(true, msg.target);
         break;
-      case "stop": stop(); break;
+      case "stop": stop("settings"); break;
       case "restart":
         if (session?.manual) {
-          stop();
-          start(true, msg.target);
+          stop("settings");
+          start(true, msg.target, "", "settings");
         } else {
-          stop();
-          void refresh();
+          stop("settings");
+          void refresh("settings");
         }
         break;
       case "refresh": void refresh(); break;
